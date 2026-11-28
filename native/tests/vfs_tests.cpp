@@ -1,4 +1,5 @@
 #include "guest_memory.hpp"
+#include "xenon_device_control.hpp"
 #include "xenon_kernel.hpp"
 #include "xenon_vfs.hpp"
 
@@ -210,8 +211,269 @@ int main() {
     assert(mem.read_be32(handle_out, rel_handle) && rel_handle != dir_handle);
     thread.cpu.gpr[3] = rel_handle;
     assert(kernel.handle_thunk(0, 0x00CF, thread, mem, yield, detail));
+
+    // 6. NtDeviceIoControlFile (0x00D9) tests on \Device\Image (dir_handle)
+    const uint32_t ioctl_iosb = 0x70002800U;
+    // 6a. Known IOCTL 0x00024400 (CheckVerify) with valid handle and IoStatusBlock
+    thread.cpu.gpr[14] = 0xCAFEBABE12345678ULL; // non-volatile register preservation check
+    thread.cpu.gpr[3] = dir_handle;
+    thread.cpu.gpr[4] = 0x0111U;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    thread.cpu.gpr[7] = ioctl_iosb;
+    thread.cpu.gpr[8] = x360::kIoctlImageCheckVerify;
+    thread.cpu.gpr[9] = 0;
+    thread.cpu.gpr[10] = 0;
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x54U, 0);
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x58U, 0);
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0);
+    assert(thread.cpu.gpr[14] == 0xCAFEBABE12345678ULL);
+    uint32_t iosb_st = 0xFFFFFFFFU, iosb_info = 0xFFFFFFFFU;
+    assert(mem.read_be32(ioctl_iosb + 0, iosb_st) && iosb_st == 0);
+    assert(mem.read_be32(ioctl_iosb + 4, iosb_info) && iosb_info == 0);
+
+    // 6b. Unknown IOCTL on \Device\Image -> STATUS_INVALID_DEVICE_REQUEST (0xC0000010)
+    thread.cpu.gpr[3] = dir_handle;
+    thread.cpu.gpr[8] = 0x00024999U;
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0xC0000010U);
+    assert(mem.read_be32(ioctl_iosb + 0, iosb_st) && iosb_st == 0xC0000010U);
+
+    // 6c. Invalid handle -> STATUS_INVALID_HANDLE (0xC0000008)
+    thread.cpu.gpr[3] = 0x9999U;
+    thread.cpu.gpr[8] = x360::kIoctlImageCheckVerify;
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0xC0000008U);
+
+    // 6d. Invalid input/output buffer -> STATUS_ACCESS_VIOLATION (0xC0000005)
+    thread.cpu.gpr[3] = dir_handle;
+    thread.cpu.gpr[9] = 0x12340000U; // unmapped input buffer
+    thread.cpu.gpr[10] = 16U;
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0xC0000005U);
+
+    thread.cpu.gpr[9] = 0;
+    thread.cpu.gpr[10] = 0;
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x54U, 0x12340000U); // unmapped output buffer
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x58U, 16U);
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0xC0000005U);
+
+    // 6e. Valid input buffer with non-zero length on CheckVerify -> STATUS_INVALID_PARAMETER (0xC000000D)
+    thread.cpu.gpr[9] = 0x70002600U;
+    thread.cpu.gpr[10] = 4U;
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x54U, 0);
+    mem.write_be32(static_cast<uint32_t>(thread.cpu.gpr[1]) + 0x58U, 0);
+    assert(kernel.handle_thunk(0, 0x00D9, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0xC000000DU);
+
     thread.cpu.gpr[3] = dir_handle;
     assert(kernel.handle_thunk(0, 0x00CF, thread, mem, yield, detail));
+
+    // 7. Regression test for NtWaitForSingleObjectEx (0x00FD) blocking on an active child thread
+    thread.cpu.gpr[3] = handle_out;
+    thread.cpu.gpr[4] = 0x10000U;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0x82001000U;
+    thread.cpu.gpr[7] = 0x82002000U;
+    thread.cpu.gpr[8] = 0;
+    thread.cpu.gpr[9] = 0; // not suspended
+    assert(kernel.handle_thunk(0, 0x000D, thread, mem, yield, detail)); // ExCreateThread
+    uint32_t child_handle = 0;
+    assert(mem.read_be32(handle_out, child_handle));
+
+    thread.cpu.gpr[3] = child_handle;
+    thread.cpu.gpr[4] = 1; // UserMode
+    thread.cpu.gpr[5] = 0; // Alertable=FALSE
+    thread.cpu.gpr[6] = 0; // Timeout=NULL (infinite)
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == child_handle && yield);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // 8. Regression test for GuestEvent (NtCreateEvent + NtWaitForSingleObjectEx)
+    const uint32_t ev_out = 0x70002900U;
+    thread.cpu.gpr[3] = ev_out;
+    thread.cpu.gpr[4] = 0;
+    thread.cpu.gpr[5] = 1; // SynchronizationEvent
+    thread.cpu.gpr[6] = 0; // initially not signaled
+    assert(kernel.handle_thunk(0, 0x00D1, thread, mem, yield, detail));
+    uint32_t ev_handle = 0;
+    assert(mem.read_be32(ev_out, ev_handle));
+
+    thread.cpu.gpr[3] = ev_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == ev_handle && yield);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // 9. Regression test for manual-reset vs auto-reset GuestEvent (NtSetEvent 0x00F5 + NtClearEvent 0x00CE)
+    thread.cpu.gpr[3] = ev_handle;
+    thread.cpu.gpr[4] = 0;
+    assert(kernel.handle_thunk(0, 0x00F5, thread, mem, yield, detail)); // NtSetEvent
+    assert(thread.cpu.gpr[3] == 0);
+
+    // Waiting on signaled auto-reset event succeeds immediately and resets it
+    thread.cpu.gpr[3] = ev_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(!thread.waiting && thread.cpu.gpr[3] == 0);
+
+    // Waiting again blocks because auto-reset cleared it
+    thread.cpu.gpr[3] = ev_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == ev_handle);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // Manual-reset event (NotificationEvent = 0) stays signaled until NtClearEvent
+    const uint32_t manual_ev_out = 0x70002910U;
+    thread.cpu.gpr[3] = manual_ev_out;
+    thread.cpu.gpr[4] = 0;
+    thread.cpu.gpr[5] = 0; // NotificationEvent (manual-reset)
+    thread.cpu.gpr[6] = 1; // initially signaled
+    assert(kernel.handle_thunk(0, 0x00D1, thread, mem, yield, detail));
+    uint32_t manual_ev_handle = 0;
+    assert(mem.read_be32(manual_ev_out, manual_ev_handle));
+
+    for (int i = 0; i < 2; ++i) {
+        thread.cpu.gpr[3] = manual_ev_handle;
+        thread.cpu.gpr[4] = 1;
+        thread.cpu.gpr[5] = 0;
+        thread.cpu.gpr[6] = 0;
+        assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+        assert(!thread.waiting && thread.cpu.gpr[3] == 0);
+    }
+
+    thread.cpu.gpr[3] = manual_ev_handle;
+    assert(kernel.handle_thunk(0, 0x00CE, thread, mem, yield, detail)); // NtClearEvent
+    assert(thread.cpu.gpr[3] == 0);
+    thread.cpu.gpr[3] = manual_ev_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == manual_ev_handle);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // 10. Regression test for GuestSemaphore (NtCreateSemaphore 0x00D5 + NtReleaseSemaphore 0x010D + NtWaitForSingleObjectEx 0x00FD)
+    const uint32_t sem_out = 0x70002920U;
+    const uint32_t prev_cnt_out = 0x70002928U;
+    thread.cpu.gpr[3] = sem_out;
+    thread.cpu.gpr[4] = 0;
+    thread.cpu.gpr[5] = 0; // initial count = 0
+    thread.cpu.gpr[6] = 2; // max count = 2
+    assert(kernel.handle_thunk(0, 0x00D5, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0);
+    uint32_t sem_handle = 0;
+    assert(mem.read_be32(sem_out, sem_handle));
+    assert(sem_handle != 0);
+
+    // Waiting on empty semaphore blocks
+    thread.cpu.gpr[3] = sem_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == sem_handle && yield);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // Release 2 units and verify two waits succeed while the third blocks
+    thread.cpu.gpr[3] = sem_handle;
+    thread.cpu.gpr[4] = 2;
+    thread.cpu.gpr[5] = prev_cnt_out;
+    assert(kernel.handle_thunk(0, 0x010D, thread, mem, yield, detail));
+    assert(thread.cpu.gpr[3] == 0);
+    uint32_t prev_cnt = 99;
+    assert(mem.read_be32(prev_cnt_out, prev_cnt));
+    assert(prev_cnt == 0);
+
+    for (int i = 0; i < 2; ++i) {
+        thread.cpu.gpr[3] = sem_handle;
+        thread.cpu.gpr[4] = 1;
+        thread.cpu.gpr[5] = 0;
+        thread.cpu.gpr[6] = 0;
+        assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+        assert(!thread.waiting && thread.cpu.gpr[3] == 0);
+    }
+
+    thread.cpu.gpr[3] = sem_handle;
+    thread.cpu.gpr[4] = 1;
+    thread.cpu.gpr[5] = 0;
+    thread.cpu.gpr[6] = 0;
+    assert(kernel.handle_thunk(0, 0x00FD, thread, mem, yield, detail));
+    assert(thread.waiting && thread.wait_handle == sem_handle);
+    thread.waiting = false;
+    thread.wait_handle = 0;
+
+    // 11. Regression test for NtOpenFile (0x00DF) + \Device\Harddisk0\partition0 logical device
+    {
+        // Invalid parameter check on 0x00DF (null FileHandle pointer)
+        thread.cpu.gpr[3] = 0;
+        thread.cpu.gpr[4] = 0x00100001U;
+        thread.cpu.gpr[5] = 0x70002A00U;
+        assert(kernel.handle_thunk(0, 0x00DF, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC000000DU);
+
+        // Open existing file via NtOpenFile (0x00DF)
+        const std::string vpath = "game:\\media\\test_open.bin";
+        {
+            std::ofstream ofs(temp_root / "media" / "test_open.bin", std::ios::binary);
+            ofs << "FH";
+        }
+        const uint32_t str_addr = 0x70002A20U;
+        const uint32_t ansi_addr = 0x70002A10U;
+        const uint32_t oa_addr = 0x70002A30U;
+        const uint32_t iosb_addr = 0x70002A40U;
+        const uint32_t handle_out = 0x70002A48U;
+        mem.write_bytes(str_addr, vpath.data(), static_cast<uint32_t>(vpath.size()));
+        const uint32_t len_pair = (static_cast<uint32_t>(vpath.size()) << 16) | static_cast<uint32_t>(vpath.size() + 1);
+        mem.write_be32(ansi_addr + 0, len_pair);
+        mem.write_be32(ansi_addr + 4, str_addr);
+        mem.write_be32(oa_addr + 0, 0);
+        mem.write_be32(oa_addr + 4, ansi_addr);
+
+        thread.cpu.gpr[3] = handle_out;
+        thread.cpu.gpr[4] = 0x00100001U;
+        thread.cpu.gpr[5] = oa_addr;
+        thread.cpu.gpr[6] = iosb_addr;
+        thread.cpu.gpr[7] = 0x00000003U;
+        thread.cpu.gpr[8] = 0x00000020U;
+        assert(kernel.handle_thunk(0, 0x00DF, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        uint32_t opened_h = 0;
+        assert(mem.read_be32(handle_out, opened_h));
+        assert(opened_h >= 0x1000U);
+        assert(kernel.vfs().close_handle(opened_h) == 0);
+
+        // \Device\Harddisk0\partition0 opens as LogicalDevice without creating a host folder
+        const auto part0 = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\partition0", 0x00100001U, 1U, 0x00000020U, true);
+        assert(part0.nt_status == 0);
+        assert(part0.handle >= 0x1000U);
+        assert(!fs::exists(temp_root / "partition0"));
+
+        std::vector<uint8_t> dev_buf;
+        const auto dev_read = kernel.vfs().read_file(part0.handle, nullptr, 16, dev_buf);
+        assert(dev_read.nt_status == 0xC0000010U); // STATUS_INVALID_DEVICE_REQUEST
+        assert(kernel.vfs().close_handle(part0.handle) == 0);
+
+        // Nonexistent subpath under partition0 must still fail
+        const auto part0_sub = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\partition0\\missing.bin", 0x00100001U, 1U, 0x00000020U, false);
+        assert(part0_sub.nt_status != 0);
+    }
 
     fs::remove_all(temp_root);
     fs::remove(outside_file);

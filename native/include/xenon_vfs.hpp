@@ -36,25 +36,31 @@ struct VfsFileInfo {
 
 class XenonVfs {
 public:
+    XenonVfs();
+
     void set_log_level(VfsLogLevel level) noexcept { log_level_ = level; }
     VfsLogLevel log_level() const noexcept { return log_level_; }
 
     void reset();
     bool register_device(const std::string& device_prefix, const std::filesystem::path& host_dir);
+    bool register_logical_device(const std::string& device_path);
+    bool is_logical_device_path(const std::string& virtual_path) const;
 
     VfsOpenResult open_or_create(const std::string& virtual_path,
                                  uint32_t desired_access,
                                  uint32_t create_disposition,
                                  uint32_t create_options,
-                                 bool is_create_call);
+                                 bool is_create_call,
+                                 uint32_t thread_id = 0);
 
     VfsReadResult read_file(uint32_t handle,
                             uint64_t* opt_offset,
                             uint32_t length,
-                            std::vector<uint8_t>& out_data);
+                            std::vector<uint8_t>& out_data,
+                            uint32_t thread_id = 0);
 
-    uint32_t query_information(uint32_t handle, VfsFileInfo& out_info);
-    uint32_t close_handle(uint32_t handle);
+    uint32_t query_information(uint32_t handle, VfsFileInfo& out_info, uint32_t thread_id = 0);
+    uint32_t close_handle(uint32_t handle, uint32_t thread_id = 0);
 
     bool is_valid_handle(uint32_t handle);
     std::string get_handle_virtual_path(uint32_t handle);
@@ -63,6 +69,7 @@ public:
 private:
     XenonPathResolver resolver_;
     XenonFileHandleTable handles_;
+    std::vector<std::string> logical_devices_;
     VfsLogLevel log_level_ = VfsLogLevel::Calls;
 };
 

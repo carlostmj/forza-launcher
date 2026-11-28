@@ -1,5 +1,6 @@
 #include "xenon_kernel.hpp"
 #include "xenon_cpu.hpp"
+#include "xenon_device_control.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,8 @@ void XenonKernel::reset() {
     xam_lib_idx_ = 1U;
     tls_values_.clear();
     threads_.clear();
+    events_.clear();
+    semaphores_.clear();
 }
 
 void XenonKernel::dump_recent_calls() const {
@@ -167,6 +170,8 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
 
             if (handle_ptr) mem.write_be32(handle_ptr, h);
             if (tid_ptr) mem.write_be32(tid_ptr, tid);
+            std::fprintf(stderr, "[THREAD] ExCreateThread T%u -> T%u handle=0x%X entry=0x%08X arg1=0x%08X arg2=0x%08X susp=%d\n",
+                         thread.thread_id, tid, h, gt.cpu.pc, start_addr, start_ctx, gt.suspended ? 1 : 0);
             cpu.gpr[3] = 0; // STATUS_SUCCESS
             return true;
         }
@@ -183,6 +188,8 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
             return true;
         }
         case 0x0019: { // ExTerminateThread
+            std::fprintf(stderr, "[THREAD] ExTerminateThread T%u (handle=0x%X) at PC=0x%08X LR=0x%08X r3=0x%08X\n",
+                         thread.thread_id, thread.handle, cpu.pc, static_cast<uint32_t>(cpu.lr), static_cast<uint32_t>(cpu.gpr[3]));
             thread.terminated = true;
             out_yield = true;
             return true;
@@ -251,6 +258,13 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
             return true;
         }
         case 0x00CE: { // NtClearEvent(HANDLE EventHandle)
+            uint32_t handle = static_cast<uint32_t>(cpu.gpr[3]);
+            for (auto& ev : events_) {
+                if (ev.handle == handle) {
+                    ev.signaled = false;
+                    break;
+                }
+            }
             cpu.gpr[3] = 0; // STATUS_SUCCESS
             return true;
         }
@@ -265,13 +279,19 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
         }
         case 0x00D1: { // NtCreateEvent(Handle*, ObjectAttributes, EventType, InitialState)
             uint32_t handle_ptr = static_cast<uint32_t>(cpu.gpr[3]);
+            uint32_t event_type = static_cast<uint32_t>(cpu.gpr[5]);
+            bool initial_state  = (cpu.gpr[6] & 0xFFU) != 0;
             uint32_t h = next_handle_++;
+            events_.push_back({h, event_type == 0U, initial_state});
             mem.write_be32(handle_ptr, h);
+            std::fprintf(stderr, "[EVENT] NtCreateEvent T%u handle=0x%X manual=%d init=%d LR=0x%08X\n",
+                         thread.thread_id, h, (event_type == 0U) ? 1 : 0, initial_state ? 1 : 0,
+                         static_cast<uint32_t>(cpu.lr));
             cpu.gpr[3] = 0; // STATUS_SUCCESS
             return true;
         }
         case 0x00D2:   // NtCreateFile(FileHandle*, DesiredAccess, ObjectAttributes*, IoStatusBlock*, AllocSize*, FileAttr, ShareAccess, CreateDisp, CreateOpts)
-        case 0x00EA: { // NtOpenFile(FileHandle*, DesiredAccess, ObjectAttributes*, IoStatusBlock*, ShareAccess, OpenOpts)
+        case 0x00DF: { // NtOpenFile(FileHandle*, DesiredAccess, ObjectAttributes*, IoStatusBlock*, ShareAccess, OpenOpts)
             const bool is_create = (ordinal == 0x00D2);
             uint32_t handle_ptr   = static_cast<uint32_t>(cpu.gpr[3]);
             uint32_t access       = static_cast<uint32_t>(cpu.gpr[4]);
@@ -336,7 +356,7 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
                 vpath = root_vpath + vpath;
             }
 
-            const VfsOpenResult res = vfs_.open_or_create(vpath, access, disp, opts, is_create);
+            const VfsOpenResult res = vfs_.open_or_create(vpath, access, disp, opts, is_create, thread.thread_id);
             mem.write_be32(handle_ptr, res.handle);
             if (iosb_ptr) {
                 mem.write_be32(iosb_ptr + 0x00, res.nt_status);
@@ -448,11 +468,50 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
             cpu.gpr[3] = rres.nt_status;
             return true;
         }
-        case 0x00D5: { // NtCreateMutant(Handle*, ObjectAttributes, InitialOwner)
+        case 0x00D5: { // NtCreateSemaphore(Handle*, ObjectAttributes, InitialCount, MaximumCount)
             uint32_t handle_ptr = static_cast<uint32_t>(cpu.gpr[3]);
+            int32_t init_cnt    = static_cast<int32_t>(static_cast<uint32_t>(cpu.gpr[5]));
+            int32_t max_cnt     = static_cast<int32_t>(static_cast<uint32_t>(cpu.gpr[6]));
             uint32_t h = next_handle_++;
+            semaphores_.push_back({h, init_cnt, max_cnt > 0 ? max_cnt : 1});
+            std::fprintf(stderr, "[SEM] NtCreateSemaphore T%u handle=0x%X init=%d max=%d LR=0x%08X\n",
+                         thread.thread_id, h, init_cnt, max_cnt, static_cast<uint32_t>(cpu.lr));
             if (handle_ptr) mem.write_be32(handle_ptr, h);
             cpu.gpr[3] = 0; // STATUS_SUCCESS
+            return true;
+        }
+        case 0x010D: { // NtReleaseSemaphore(Handle, ReleaseCount, PreviousCount*)
+            uint32_t handle  = static_cast<uint32_t>(cpu.gpr[3]);
+            int32_t rel_cnt  = static_cast<int32_t>(static_cast<uint32_t>(cpu.gpr[4]));
+            uint32_t prev_ptr = static_cast<uint32_t>(cpu.gpr[5]);
+            for (auto& sem : semaphores_) {
+                if (sem.handle == handle) {
+                    if (prev_ptr) mem.write_be32(prev_ptr, static_cast<uint32_t>(sem.count));
+                    sem.count = std::min<int32_t>(sem.max_count, sem.count + rel_cnt);
+                    cpu.gpr[3] = 0; // STATUS_SUCCESS
+                    out_yield = true;
+                    return true;
+                }
+            }
+            cpu.gpr[3] = 0xC0000008U; // STATUS_INVALID_HANDLE
+            return true;
+        }
+        case 0x00D9: { // NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, IoControlCode, InputBuffer, InputLen, OutputBuffer, OutputLen)
+            DeviceIoControlRequest req{};
+            req.file_handle     = static_cast<uint32_t>(cpu.gpr[3]);
+            req.event_handle    = static_cast<uint32_t>(cpu.gpr[4]);
+            req.apc_routine     = static_cast<uint32_t>(cpu.gpr[5]);
+            req.apc_context     = static_cast<uint32_t>(cpu.gpr[6]);
+            req.iosb_ptr        = static_cast<uint32_t>(cpu.gpr[7]);
+            req.io_control_code = static_cast<uint32_t>(cpu.gpr[8]);
+            req.input_buffer    = static_cast<uint32_t>(cpu.gpr[9]);
+            req.input_length    = static_cast<uint32_t>(cpu.gpr[10]);
+            const uint32_t sp   = static_cast<uint32_t>(cpu.gpr[1]);
+            mem.read_be32(sp + 0x54U, req.output_buffer);
+            mem.read_be32(sp + 0x58U, req.output_length);
+
+            const DeviceIoControlResult res = XenonDeviceControl::dispatch(vfs_, mem, req);
+            cpu.gpr[3] = res.nt_status;
             return true;
         }
         case 0x00DA: { // NtDuplicateObject(SourceHandle, TargetHandle*, Options)
@@ -472,13 +531,81 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
                     break;
                 }
             }
+            for (auto& ev : events_) {
+                if (ev.handle == handle) {
+                    if (out_ptr) mem.write_be32(out_ptr, ev.signaled ? 1U : 0U);
+                    std::fprintf(stderr, "[EVENT] NtSetEvent T%u handle=0x%X prev=%d -> 1 LR=0x%08X\n",
+                                 thread.thread_id, handle, ev.signaled ? 1 : 0, static_cast<uint32_t>(cpu.lr));
+                    ev.signaled = true;
+                    cpu.gpr[3] = 0;
+                    out_yield = true;
+                    return true;
+                }
+            }
             if (out_ptr) mem.write_be32(out_ptr, 1U);
             cpu.gpr[3] = 0; // STATUS_SUCCESS
             out_yield = true;
             return true;
         }
-        case 0x00FD: { // NtDelayExecution / Sleep / priority
-            cpu.gpr[3] = 0; // STATUS_SUCCESS
+        case 0x00FD: { // NtWaitForSingleObjectEx(Handle, WaitMode, Alertable, Timeout*)
+            uint32_t handle = static_cast<uint32_t>(cpu.gpr[3]);
+            uint32_t timeout_ptr = static_cast<uint32_t>(cpu.gpr[6]);
+            std::fprintf(stderr, "[WAIT] NtWaitForSingleObjectEx T%u handle=0x%X timeout_ptr=0x%08X LR=0x%08X\n",
+                         thread.thread_id, handle, timeout_ptr, static_cast<uint32_t>(cpu.lr));
+            bool is_zero_timeout = false;
+            if (timeout_ptr != 0) {
+                uint32_t hi = 0, lo = 0;
+                if (mem.read_be32(timeout_ptr + 0, hi) && mem.read_be32(timeout_ptr + 4, lo)) {
+                    if (hi == 0 && lo == 0) is_zero_timeout = true;
+                }
+            }
+            for (const auto& t : threads_) {
+                if (t.handle == handle && !t.terminated && t.handle != thread.handle) {
+                    if (is_zero_timeout) {
+                        cpu.gpr[3] = 0x00000102U; // STATUS_TIMEOUT
+                        return true;
+                    }
+                    thread.waiting = true;
+                    thread.wait_handle = handle;
+                    out_yield = true;
+                    return true;
+                }
+            }
+            for (auto& ev : events_) {
+                if (ev.handle == handle) {
+                    if (ev.signaled) {
+                        if (!ev.manual_reset) ev.signaled = false;
+                        cpu.gpr[3] = 0; // STATUS_WAIT_0
+                        return true;
+                    }
+                    if (is_zero_timeout) {
+                        cpu.gpr[3] = 0x00000102U; // STATUS_TIMEOUT
+                        return true;
+                    }
+                    thread.waiting = true;
+                    thread.wait_handle = handle;
+                    out_yield = true;
+                    return true;
+                }
+            }
+            for (auto& sem : semaphores_) {
+                if (sem.handle == handle) {
+                    if (sem.count > 0) {
+                        --sem.count;
+                        cpu.gpr[3] = 0; // STATUS_WAIT_0
+                        return true;
+                    }
+                    if (is_zero_timeout) {
+                        cpu.gpr[3] = 0x00000102U; // STATUS_TIMEOUT
+                        return true;
+                    }
+                    thread.waiting = true;
+                    thread.wait_handle = handle;
+                    out_yield = true;
+                    return true;
+                }
+            }
+            cpu.gpr[3] = 0; // STATUS_WAIT_0
             out_yield = true;
             return true;
         }
@@ -755,6 +882,14 @@ bool XenonKernel::handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread&
         case 0x01F7: // XamNotifyCreateListener
             cpu.gpr[3] = next_handle_++;
             return true;
+        case 0x01A4: { // XamLoaderLaunchTitle(szLaunchPath, dwFlags)
+            for (auto& t : threads_) {
+                t.terminated = true;
+            }
+            out_yield = true;
+            cpu.gpr[3] = 0;
+            return true;
+        }
         case 0x01A7: // Xam stubs
         case 0x01A8:
         case 0x0266:

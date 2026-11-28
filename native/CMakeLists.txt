@@ -14,6 +14,7 @@ add_library(x360core SHARED
     src/xenon_path_resolver.cpp
     src/xenon_file_handle.cpp
     src/xenon_vfs.cpp
+    src/xenon_device_control.cpp
     src/x360_api.cpp
 )
 
@@ -40,6 +41,7 @@ if(BUILD_TESTING)
         src/xenon_path_resolver.cpp
         src/xenon_file_handle.cpp
         src/xenon_vfs.cpp
+        src/xenon_device_control.cpp
     )
     target_include_directories(x360_vfs_tests PRIVATE include)
     if(NOT MSVC AND WIN32)

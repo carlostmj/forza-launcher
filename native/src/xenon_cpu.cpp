@@ -88,8 +88,8 @@ CpuRunResult run_xenon_scheduler(XenonKernel& kernel, GuestMemory& mem, uint64_t
     char msg[512];
     size_t cur_thread_idx = 0;
     uint32_t slice = 0;
-    uint32_t trace_pc[16]{};
-    uint32_t trace_insn[16]{};
+    uint32_t trace_pc[128]{};
+    uint32_t trace_insn[128]{};
     uint64_t trace_pos = 0;
 
     for (uint64_t step = 0; step < max_steps; ++step) {
@@ -98,6 +98,47 @@ CpuRunResult run_xenon_scheduler(XenonKernel& kernel, GuestMemory& mem, uint64_t
             res.stop_reason = CpuStopReason::AllThreadsTerminated;
             res.detail = "No threads registered.";
             return res;
+        }
+
+        // Wake up any threads waiting on a terminated thread, signaled event, or positive semaphore
+        auto& events = kernel.events();
+        auto& semaphores = kernel.semaphores();
+        for (auto& wt : threads) {
+            if (wt.waiting && wt.wait_handle != 0) {
+                bool woke = false;
+                for (const auto& target : threads) {
+                    if (target.handle == wt.wait_handle && target.terminated) {
+                        wt.waiting = false;
+                        wt.wait_handle = 0;
+                        wt.cpu.gpr[3] = 0; // STATUS_WAIT_0
+                        woke = true;
+                        break;
+                    }
+                }
+                if (!woke) {
+                    for (auto& ev : events) {
+                        if (ev.handle == wt.wait_handle && ev.signaled) {
+                            if (!ev.manual_reset) ev.signaled = false;
+                            wt.waiting = false;
+                            wt.wait_handle = 0;
+                            wt.cpu.gpr[3] = 0; // STATUS_WAIT_0
+                            woke = true;
+                            break;
+                        }
+                    }
+                }
+                if (!woke) {
+                    for (auto& sem : semaphores) {
+                        if (sem.handle == wt.wait_handle && sem.count > 0) {
+                            --sem.count;
+                            wt.waiting = false;
+                            wt.wait_handle = 0;
+                            wt.cpu.gpr[3] = 0; // STATUS_WAIT_0
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         // Find next runnable thread
@@ -111,6 +152,11 @@ CpuRunResult run_xenon_scheduler(XenonKernel& kernel, GuestMemory& mem, uint64_t
             }
         }
         if (!found) {
+            for (const auto& t : threads) {
+                std::fprintf(stderr, "[SCHED END] T%u handle=0x%X PC=0x%08X LR=0x%08X susp=%d term=%d wait=%d wait_h=0x%X\n",
+                             t.thread_id, t.handle, t.cpu.pc, static_cast<uint32_t>(t.cpu.lr),
+                             t.suspended ? 1 : 0, t.terminated ? 1 : 0, t.waiting ? 1 : 0, t.wait_handle);
+            }
             res.stop_reason = CpuStopReason::AllThreadsTerminated;
             res.steps_executed = step;
             res.detail = "All threads terminated or suspended/waiting.";
@@ -131,10 +177,30 @@ CpuRunResult run_xenon_scheduler(XenonKernel& kernel, GuestMemory& mem, uint64_t
         }
 
         const uint32_t cur_pc = cpu.pc;
-        trace_pc[trace_pos & 15] = cur_pc;
-        trace_insn[trace_pos & 15] = insn;
+        trace_pc[trace_pos & 127] = cur_pc;
+        trace_insn[trace_pos & 127] = insn;
         ++trace_pos;
         uint32_t next_pc = cur_pc + 4;
+
+        if (cur_pc == 0x82C01038U || cur_pc == 0x82C0109CU || cur_pc == 0x8255AE10U || cur_pc == 0x8255AE44U || cur_pc == 0x82C00E50U) {
+            std::fprintf(stderr, "[DBG BP] T%u PC=0x%08X LR=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X\n",
+                         active_thread.thread_id, cur_pc, static_cast<uint32_t>(cpu.lr),
+                         static_cast<uint32_t>(cpu.gpr[3]), static_cast<uint32_t>(cpu.gpr[4]),
+                         static_cast<uint32_t>(cpu.gpr[5]));
+        }
+
+        if (cur_pc == 0x8255AE48U || cur_pc == 0x8255AE50U) {
+            std::fprintf(stderr, "[DBG T%u] PC=0x%08X r3=0x%08X\n",
+                         active_thread.thread_id, cur_pc, static_cast<uint32_t>(cpu.gpr[3]));
+            if (cur_pc == 0x8255AE48U) {
+                std::fprintf(stderr, "[DBG] Words 0x823ED888..0x823ED920:\n");
+                for (uint32_t a = 0x823ED888U; a <= 0x823ED920U; a += 4) {
+                    uint32_t w = 0;
+                    mem.read_be32(a, w);
+                    std::fprintf(stderr, "  0x%08X: 0x%08X\n", a, w);
+                }
+            }
+        }
         const uint32_t op = (insn >> 26) & 0x3FU;
         const uint32_t rd = (insn >> 21) & 0x1FU;
         const uint32_t ra = (insn >> 16) & 0x1FU;

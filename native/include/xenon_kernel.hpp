@@ -11,6 +11,18 @@
 
 namespace x360 {
 
+struct GuestEvent {
+    uint32_t handle = 0;
+    bool manual_reset = false;
+    bool signaled = false;
+};
+
+struct GuestSemaphore {
+    uint32_t handle = 0;
+    int32_t count = 0;
+    int32_t max_count = 1;
+};
+
 struct GuestThread {
     uint32_t handle = 0;
     uint32_t thread_id = 0;
@@ -18,6 +30,7 @@ struct GuestThread {
     bool suspended = false;
     bool terminated = false;
     bool waiting = false;
+    uint32_t wait_handle = 0;
     std::unordered_map<uint32_t, uint32_t> tls_values;
 };
 
@@ -31,6 +44,8 @@ public:
     bool handle_thunk(uint8_t lib_index, uint16_t ordinal, GuestThread& thread, GuestMemory& mem, bool& out_yield, std::string& out_detail);
 
     std::vector<GuestThread>& threads() { return threads_; }
+    std::vector<GuestEvent>& events() { return events_; }
+    std::vector<GuestSemaphore>& semaphores() { return semaphores_; }
     XenonVfs& vfs() { return vfs_; }
     const XenonVfs& vfs() const { return vfs_; }
     void dump_recent_calls() const;
@@ -57,6 +72,8 @@ private:
     uint8_t xam_lib_idx_ = 1U;
     std::unordered_map<uint32_t, uint32_t> tls_values_;
     std::vector<GuestThread> threads_;
+    std::vector<GuestEvent> events_;
+    std::vector<GuestSemaphore> semaphores_;
 };
 
 } // namespace x360
