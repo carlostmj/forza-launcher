@@ -29,7 +29,6 @@ Forza Launcher/
 │       ├── Program.cs          # Ponto de entrada do launcher
 │       └── Xbox360Runner.csproj
 ├── build.bat                   # Compila x360core.dll (Release) e Xbox360Runner.exe (.NET 10)
-└── atualizar_github.bat        # Atalho para commitar e enviar atualizações para o GitHub
 ```
 
 ---
@@ -53,16 +52,7 @@ O script irá:
 
 ---
 
-## Atualizar no GitHub
-
-Para enviar alterações locais para o repositório, basta executar:
-
-```bat
-atualizar_github.bat
-```
-
----
-
 ## Créditos
 
-- **Autor:** [Carlos (@carlostmj)](https://github.com/carlostmj)
+- **Desenvolvido por:** [Carlos (@carlostmj)](https://github.com/carlostmj)
+- **Organização:** [Ynix Labs](https://github.com/ynix-labs)
