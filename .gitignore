@@ -1,0 +1,12 @@
+native/build/
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.exe
+*.dll
+*.pdb
+*.obj
+*.a
