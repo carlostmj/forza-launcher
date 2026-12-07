@@ -34,6 +34,7 @@ public:
 
 private:
     static DeviceIoControlResult handle_image_device(const DeviceIoControlRequest& req, GuestMemory& mem);
+    static DeviceIoControlResult handle_disk_device(const DeviceIoControlRequest& req, GuestMemory& mem);
 };
 
 } // namespace x360

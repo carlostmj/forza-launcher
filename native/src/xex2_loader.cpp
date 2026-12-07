@@ -101,6 +101,11 @@ X360Status parse_xex2_file(const std::string& path_utf8, Xex2Parsed& out_parsed,
         case kOptOriginalBaseAddr:
             out_parsed.info.base_address = val;
             break;
+        case 0x0000E104U: // XEX_HEADER_EXPORTS_BY_NAME (xex2_opt_data_directory: offset, size)
+            if (static_cast<uint64_t>(val) + 8 <= header_read_size) {
+                out_parsed.pe_exports_offset = read_be32(buf.data() + val);
+            }
+            break;
         case kOptDefaultStackSize:
             out_parsed.info.default_stack_size = val;
             break;
@@ -216,9 +221,9 @@ X360Status parse_xex2_file(const std::string& path_utf8, Xex2Parsed& out_parsed,
         }
     }
 
-    // Security info: image_size at +0x04, load_address at +0x110, aes_key at +0x150
+    // Security info: image_size at +0x04, load_address at +0x110, aes_key at +0x150, export_table at +0x160
     const uint32_t sec_off = out_parsed.info.security_info_offset;
-    if (static_cast<uint64_t>(sec_off) + 0x160 <= header_read_size) {
+    if (static_cast<uint64_t>(sec_off) + 0x164 <= header_read_size) {
         out_parsed.info.image_size = read_be32(buf.data() + sec_off + 0x04);
         const uint32_t sec_load_addr = read_be32(buf.data() + sec_off + 0x110);
         if (out_parsed.info.base_address == 0 && sec_load_addr != 0) {
@@ -229,6 +234,7 @@ X360Status parse_xex2_file(const std::string& path_utf8, Xex2Parsed& out_parsed,
             const uint8_t zero_iv[16]{};
             aes128_cbc_decrypt_inplace(kXex2RetailKey, zero_iv, out_parsed.session_key, 16);
         }
+        out_parsed.export_table_addr = read_be32(buf.data() + sec_off + 0x160);
     }
 
     return X360_OK;
@@ -307,6 +313,77 @@ X360Status load_xex2_into_memory(const std::string& path_utf8, const Xex2Parsed&
     }
 
     return X360_OK;
+}
+
+namespace {
+
+uint16_t read_le16_mem(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t read_le32_mem(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+} // namespace
+
+void parse_pe_sections_from_memory(const GuestMemory& memory, uint32_t base_address, std::vector<Xex2SectionInfo>& out_sections) {
+    out_sections.clear();
+    if (base_address == 0) {
+        return;
+    }
+
+    uint8_t dos_hdr[64]{};
+    if (!memory.read_bytes(base_address, dos_hdr, sizeof(dos_hdr))) {
+        return;
+    }
+    if (dos_hdr[0] != 'M' || dos_hdr[1] != 'Z') {
+        return;
+    }
+
+    const uint32_t e_lfanew = read_le32_mem(dos_hdr + 0x3C);
+    if (e_lfanew > 0x10000U) {
+        return;
+    }
+
+    uint8_t nt_hdr[24]{};
+    if (!memory.read_bytes(base_address + e_lfanew, nt_hdr, sizeof(nt_hdr))) {
+        return;
+    }
+    if (nt_hdr[0] != 'P' || nt_hdr[1] != 'E' || nt_hdr[2] != 0 || nt_hdr[3] != 0) {
+        return;
+    }
+
+    const uint16_t num_sections = read_le16_mem(nt_hdr + 6);
+    const uint16_t opt_hdr_size = read_le16_mem(nt_hdr + 20);
+    if (num_sections == 0 || num_sections > 64U) {
+        return;
+    }
+
+    const uint32_t sec_table_addr = base_address + e_lfanew + 24U + opt_hdr_size;
+    out_sections.reserve(num_sections);
+    for (uint16_t i = 0; i < num_sections; ++i) {
+        uint8_t sec[40]{};
+        if (!memory.read_bytes(sec_table_addr + static_cast<uint32_t>(i) * 40U, sec, sizeof(sec))) {
+            break;
+        }
+        Xex2SectionInfo info{};
+        std::memcpy(info.name, sec, 8);
+        info.name[8] = '\0';
+        const uint32_t vsize = read_le32_mem(sec + 8);
+        const uint32_t rva   = read_le32_mem(sec + 12);
+        const uint32_t rsize = read_le32_mem(sec + 16);
+        info.virtual_address = base_address + rva;
+        info.virtual_size    = (vsize != 0) ? vsize : rsize;
+        info.characteristics = read_le32_mem(sec + 36);
+        info.executable      = (info.characteristics & 0x20000020U) != 0; // IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE
+        info.readable        = (info.characteristics & 0x40000000U) != 0; // IMAGE_SCN_MEM_READ
+        info.writable        = (info.characteristics & 0x80000000U) != 0; // IMAGE_SCN_MEM_WRITE
+        out_sections.push_back(info);
+    }
 }
 
 } // namespace x360

@@ -1,6 +1,8 @@
 #include "guest_memory.hpp"
+#include "xenon_cpu.hpp"
 #include "xenon_device_control.hpp"
 #include "xenon_kernel.hpp"
+#include "xenon_re_lab.hpp"
 #include "xenon_vfs.hpp"
 
 #include <cassert>
@@ -28,6 +30,7 @@ int main() {
     namespace fs = std::filesystem;
     const fs::path temp_root = fs::temp_directory_path() / "x360runner_vfs_test";
     const fs::path outside_file = fs::temp_directory_path() / "x360runner_outside_secret.txt";
+
     fs::remove_all(temp_root);
     fs::create_directories(temp_root / "media");
 
@@ -59,7 +62,7 @@ int main() {
     assert(!vfs.resolver().resolve("game:\\..\\x360runner_outside_secret.txt").has_value());
     assert(!vfs.resolver().resolve("game:\\media\\..\\..\\x360runner_outside_secret.txt").has_value());
     assert(!vfs.resolver().resolve("game:\\C:\\Windows\\System32\\cmd.exe").has_value());
-    assert(!vfs.resolver().resolve(std::string("game:\\media\x01bad")).has_value());
+    assert(!vfs.resolver().resolve(std::string("game:\\media\x01" "bad")).has_value());
 
     // 3. Non-existent file & directory
     auto not_found = vfs.open_or_create("game:\\media\\does_not_exist.bin", 0x00100001U, 1U, 0U, true);
@@ -466,13 +469,367 @@ int main() {
 
         std::vector<uint8_t> dev_buf;
         const auto dev_read = kernel.vfs().read_file(part0.handle, nullptr, 16, dev_buf);
-        assert(dev_read.nt_status == 0xC0000010U); // STATUS_INVALID_DEVICE_REQUEST
+        assert(dev_read.nt_status == 0);
+        assert(dev_read.bytes_read == 16 && dev_buf.size() == 16);
         assert(kernel.vfs().close_handle(part0.handle) == 0);
 
         // Nonexistent subpath under partition0 must still fail
         const auto part0_sub = kernel.vfs().open_or_create(
             "\\Device\\Harddisk0\\partition0\\missing.bin", 0x00100001U, 1U, 0x00000020U, false);
         assert(part0_sub.nt_status != 0);
+    }
+
+    // 12. Regression test for XexGetModuleHandle (0x0195), XexGetProcedureAddress (0x0197), and XexLoadImage (0x0199)
+    {
+        const uint32_t name_addr = 0x70002B00U;
+        const uint32_t out_h_addr = 0x70002B40U;
+        const uint32_t out_fn_addr = 0x70002B48U;
+
+        const std::string xam_name = "xam.xex";
+        mem.write_bytes(name_addr, xam_name.c_str(), static_cast<uint32_t>(xam_name.size() + 1));
+        thread.cpu.gpr[3] = name_addr;
+        thread.cpu.gpr[4] = out_h_addr;
+        assert(kernel.handle_thunk(0, 0x0195, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        uint32_t xam_h = 0;
+        assert(mem.read_be32(out_h_addr, xam_h));
+        assert(xam_h == 0x30008000U);
+
+        // XexGetProcedureAddress rejects null out_fn_ptr and invalid module handle
+        thread.cpu.gpr[3] = xam_h;
+        thread.cpu.gpr[4] = 0x0001U;
+        thread.cpu.gpr[5] = 0;
+        assert(kernel.handle_thunk(0, 0x0197, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC000000DU);
+
+        thread.cpu.gpr[3] = 0x30009900U;
+        thread.cpu.gpr[4] = 0x0001U;
+        thread.cpu.gpr[5] = out_fn_addr;
+        assert(kernel.handle_thunk(0, 0x0197, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC0000008U);
+
+        // XexLoadImage fails cleanly on missing XEX path
+        const std::string missing_xex = "game:\\nonexistent_module.xex";
+        mem.write_bytes(name_addr, missing_xex.c_str(), static_cast<uint32_t>(missing_xex.size() + 1));
+        thread.cpu.gpr[3] = name_addr;
+        thread.cpu.gpr[4] = 0;
+        thread.cpu.gpr[5] = 0;
+        thread.cpu.gpr[6] = out_h_addr;
+        assert(kernel.handle_thunk(0, 0x0199, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC0000034U);
+    }
+
+    // 13. Regression test for executable section registry, CPU dynamic module jump, and RE lab
+    {
+        x360::GuestMemory dyn_mem;
+        x360::XenonKernel dyn_kernel;
+        x360::Xex2Parsed main_xex{};
+        main_xex.info.base_address = 0x82000000U;
+        main_xex.info.image_size = 0x00100000U;
+        main_xex.info.entry_point = 0x82000100U;
+        dyn_mem.allocate_range(0x82000000U, 0x00100000U);
+        dyn_kernel.resolve_imports(main_xex, dyn_mem);
+
+        // Register dynamic module executable section [0x88001000, 0x88002000) and leave 0x88003000 non-executable
+        dyn_mem.allocate_range(0x88000000U, 0x00010000U);
+        dyn_kernel.register_exec_region(0x88001000U, 0x88002000U, 0x20000020U, "dyn_mod.xex", ".text");
+        assert(dyn_kernel.is_executable_address(0x88001000U));
+        assert(!dyn_kernel.is_executable_address(0x88001002U)); // unaligned
+        assert(!dyn_kernel.is_executable_address(0x88003000U)); // non-executable data
+
+        // Main code at 0x82000100 calls dynamic module at 0x88001000 via mtctr + bctrl, then jumps to non-exec 0x88003000
+        dyn_mem.write_be32(0x82000100U, 0x3D608800U); // lis r11, 0x8800
+        dyn_mem.write_be32(0x82000104U, 0x616B1000U); // ori r11, r11, 0x1000
+        dyn_mem.write_be32(0x82000108U, 0x7D6903A6U); // mtctr r11
+        dyn_mem.write_be32(0x8200010CU, 0x4E800421U); // bctrl -> 0x88001000
+        dyn_mem.write_be32(0x82000110U, 0x3D608800U); // lis r11, 0x8800
+        dyn_mem.write_be32(0x82000114U, 0x616B3000U); // ori r11, r11, 0x3000
+        dyn_mem.write_be32(0x82000118U, 0x7D6903A6U); // mtctr r11
+        dyn_mem.write_be32(0x8200011CU, 0x4E800420U); // bctr -> 0x88003000 (must be rejected!)
+
+        // Dynamic module function at 0x88001000: li r3, 42; blr
+        dyn_mem.write_be32(0x88001000U, 0x3860002AU);
+        dyn_mem.write_be32(0x88001004U, 0x4E800020U);
+
+        dyn_kernel.init_main_thread(dyn_mem, 0x82000100U, 0x10000U);
+        const auto run_res = x360::run_xenon_scheduler(dyn_kernel, dyn_mem, 100);
+        assert(run_res.stop_reason == x360::CpuStopReason::UnmappedFetch);
+        assert(run_res.fault_pc == 0x88003000U);
+        assert(dyn_kernel.threads()[0].cpu.gpr[3] == 42U);
+
+        // RE Lab smoke checks
+        assert(x360::disassemble_ppc_insn(0x88001004U, 0x4E800020U).find("blr") != std::string::npos);
+        x360::ExecTraceRing ring;
+        ring.push(1, 0x8200010CU, 0x82000110U, 0x88001000U, "dyn_mod.xex");
+        assert(ring.snapshot().size() == 1);
+    }
+
+    // 14. Regression test for NtQueryFullAttributesFile (0x00E7) and RE Lab KnowledgeDb + API Discovery
+    {
+        // Null parameter check
+        thread.cpu.gpr[3] = 0;
+        thread.cpu.gpr[4] = 0x70002C00U;
+        assert(kernel.handle_thunk(0, 0x00E7, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC000000DU);
+
+        // Unmapped output buffer check
+        thread.cpu.gpr[3] = 0x70002C40U;
+        thread.cpu.gpr[4] = 0x12340000U;
+        assert(kernel.handle_thunk(0, 0x00E7, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC0000005U);
+
+        // Query existing file game:\media\test_open.bin (2 bytes)
+        const std::string qpath = "game:\\media\\test_open.bin";
+        const uint32_t str_addr = 0x70002C10U;
+        const uint32_t ansi_addr = 0x70002C00U;
+        const uint32_t oa_addr = 0x70002C50U;
+        const uint32_t info_addr = 0x70002C80U;
+        mem.write_bytes(str_addr, qpath.data(), static_cast<uint32_t>(qpath.size()));
+        mem.write_be32(ansi_addr + 0, (static_cast<uint32_t>(qpath.size()) << 16) | static_cast<uint32_t>(qpath.size() + 1));
+        mem.write_be32(ansi_addr + 4, str_addr);
+        mem.write_be32(oa_addr + 0, 0);
+        mem.write_be32(oa_addr + 4, ansi_addr);
+
+        thread.cpu.gpr[3] = oa_addr;
+        thread.cpu.gpr[4] = info_addr;
+        assert(kernel.handle_thunk(0, 0x00E7, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        uint32_t alloc_lo = 0, eof_lo = 0, attrs = 0;
+        assert(mem.read_be32(info_addr + 0x24U, alloc_lo) && alloc_lo == 4096U);
+        assert(mem.read_be32(info_addr + 0x2CU, eof_lo) && eof_lo == 2U);
+        assert(mem.read_be32(info_addr + 0x30U, attrs) && attrs == 0x80U);
+
+        // Verify KnowledgeDb recorded 0x00E7 as Confirmed and persists JSON
+        const auto* entry = kernel.knowledge_db().find("xboxkrnl.exe", 0x00E7);
+        assert(entry != nullptr && entry->confidence == x360::ApiConfidence::Confirmed);
+        const auto json_path = (temp_root / "re_test.json").string();
+        assert(kernel.knowledge_db().save_json(json_path));
+        assert(fs::exists(temp_root / "re_test.json"));
+        assert(!kernel.trace_ring().snapshot().empty());
+
+        // Missing file returns STATUS_OBJECT_NAME_NOT_FOUND
+        const std::string mpath = "game:\\media\\does_not_exist.bin";
+        mem.write_bytes(str_addr, mpath.data(), static_cast<uint32_t>(mpath.size()));
+        mem.write_be32(ansi_addr + 0, (static_cast<uint32_t>(mpath.size()) << 16) | static_cast<uint32_t>(mpath.size() + 1));
+        thread.cpu.gpr[3] = oa_addr;
+        thread.cpu.gpr[4] = info_addr;
+        assert(kernel.handle_thunk(0, 0x00E7, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC0000034U);
+
+        // Unimplemented ordinal triggers automatic API Discovery into KnowledgeDb
+        assert(!kernel.handle_thunk(0, 0x07FF, thread, mem, yield, detail));
+        const auto* unk = kernel.knowledge_db().find("xboxkrnl.exe", 0x07FF);
+        assert(unk != nullptr && unk->confidence == x360::ApiConfidence::Unknown);
+    }
+
+    // 15. Regression test for KeQueryBasePriorityThread (0x0081), KeSetBasePriorityThread (0x0083), KnowledgeDb protection, and analyze_caller_flow
+    {
+        thread.cpu.gpr[3] = 0;
+        assert(kernel.handle_thunk(0, 0x0081, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+
+        thread.cpu.gpr[3] = 0;
+        thread.cpu.gpr[4] = 16;
+        assert(kernel.handle_thunk(0, 0x0083, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+
+        thread.cpu.gpr[3] = 0;
+        assert(kernel.handle_thunk(0, 0x0081, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 16);
+
+        // KnowledgeDb must not downgrade Confirmed 0x0081 to Unknown
+        kernel.knowledge_db().upsert({"xboxkrnl.exe", 0x0081, "downgrade", "", x360::ApiConfidence::Unknown, 0, 0, {}, 0, 0, ""});
+        const auto* prio_entry = kernel.knowledge_db().find("xboxkrnl.exe", 0x0081);
+        assert(prio_entry != nullptr && prio_entry->confidence == x360::ApiConfidence::Confirmed);
+        assert(prio_entry->name == "KeQueryBasePriorityThread");
+
+        // analyze_caller_flow detects pre-call, ret-save, ret-cmp, and ret-branch
+        const uint32_t flow_base = 0x70003000U;
+        mem.write_be32(flow_base + 0x00U, 0x48000011U); // bl +0x10
+        mem.write_be32(flow_base + 0x10U, 0x48000021U); // target call (LR = flow_base + 0x14)
+        mem.write_be32(flow_base + 0x14U, 0x7C7F1B78U); // mr r31, r3
+        mem.write_be32(flow_base + 0x18U, 0x2F030010U); // cmpwi cr6, r3, 16
+        mem.write_be32(flow_base + 0x1CU, 0x409A000CU); // bne cr6, +12
+        const auto flow = x360::analyze_caller_flow(mem, flow_base + 0x14U);
+        assert(flow.size() >= 4);
+    }
+
+    // 16. Regression test for XeCryptSha (0x0192) with NIST SHA-1 vector ("abc")
+    {
+        const uint32_t sha_in = 0x70003100U;
+        const uint32_t sha_out = 0x70003140U;
+        mem.write_bytes(sha_in, "abc", 3);
+        thread.cpu.gpr[3] = sha_in;
+        thread.cpu.gpr[4] = 3;
+        thread.cpu.gpr[5] = 0;
+        thread.cpu.gpr[6] = 0;
+        thread.cpu.gpr[7] = 0;
+        thread.cpu.gpr[8] = 0;
+        thread.cpu.gpr[9] = sha_out;
+        thread.cpu.gpr[10] = 20;
+        assert(kernel.handle_thunk(0, 0x0192, thread, mem, yield, detail));
+        uint8_t digest[20]{};
+        assert(mem.read_bytes(sha_out, digest, 20));
+        const uint8_t expected[20] = {
+            0xA9, 0x99, 0x3E, 0x36, 0x47, 0x06, 0x81, 0x6A, 0xBA, 0x3E,
+            0x25, 0x71, 0x78, 0x50, 0xC2, 0x6C, 0x9C, 0xD0, 0xD8, 0x9D
+        };
+        for (int i = 0; i < 20; ++i) {
+            assert(digest[i] == expected[i]);
+        }
+    }
+
+    // 17. Regression test for XeKeysConsolePrivateKeySign (0x0256)
+    {
+        const uint32_t cert_out = 0x70003200U;
+        thread.cpu.gpr[3] = 0;
+        thread.cpu.gpr[4] = cert_out;
+        assert(kernel.handle_thunk(0, 0x0256, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0); // FALSE on null hash
+
+        thread.cpu.gpr[3] = 0x70003140U;
+        thread.cpu.gpr[4] = cert_out;
+        assert(kernel.handle_thunk(0, 0x0256, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 1); // TRUE
+        uint8_t hdr[2]{};
+        assert(mem.read_bytes(cert_out, hdr, 2) && hdr[0] == 0x01 && hdr[1] == 0xA8);
+    }
+
+    // 18. Regression test for NtWriteFile (0x00FF) on LogicalDevice
+    {
+        const auto part0 = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\partition0", 0xC0100000U, 1U, 0x00000022U, true);
+        assert(part0.nt_status == 0);
+        const uint32_t wbuf = 0x70003300U;
+        const uint32_t wiosb = 0x70003340U;
+        mem.write_bytes(wbuf, "TEST", 4);
+        thread.cpu.gpr[3] = part0.handle;
+        thread.cpu.gpr[7] = wiosb;
+        thread.cpu.gpr[8] = wbuf;
+        thread.cpu.gpr[9] = 4;
+        thread.cpu.gpr[10] = 0;
+        assert(kernel.handle_thunk(0, 0x00FF, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        uint32_t written = 0;
+        assert(mem.read_be32(wiosb + 4, written) && written == 4U);
+        assert(kernel.vfs().close_handle(part0.handle) == 0);
+    }
+
+    // 19. Regression test for _snprintf (0x013A)
+    {
+        const uint32_t fmt_addr = 0x70003400U;
+        const uint32_t out_addr = 0x70003440U;
+        const std::string fmt = "\\Device\\Harddisk0\\Cache%u";
+        mem.write_bytes(fmt_addr, fmt.c_str(), static_cast<uint32_t>(fmt.size() + 1));
+        thread.cpu.gpr[3] = out_addr;
+        thread.cpu.gpr[4] = 42;
+        thread.cpu.gpr[5] = fmt_addr;
+        thread.cpu.gpr[6] = 0;
+        assert(kernel.handle_thunk(0, 0x013A, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 23);
+        assert(x360::probe_guest_ascii(mem, out_addr, 42) == "\\Device\\Harddisk0\\Cache0");
+    }
+
+    // 20. Regression test for NtQueryVolumeInformationFile (0x00EF)
+    {
+        const auto cache0 = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\Cache0", 0x00100003U, 1U, 0x00000018U, false);
+        assert(cache0.nt_status == 0);
+        const uint32_t viosb = 0x70003500U;
+        const uint32_t vinfo = 0x70003520U;
+        thread.cpu.gpr[3] = cache0.handle;
+        thread.cpu.gpr[4] = viosb;
+        thread.cpu.gpr[5] = vinfo;
+        thread.cpu.gpr[6] = 8;
+        thread.cpu.gpr[7] = 4; // FileFsDeviceInformation
+        assert(kernel.handle_thunk(0, 0x00EF, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        uint32_t dev_type = 0;
+        assert(mem.read_be32(vinfo, dev_type) && dev_type == 7U);
+        assert(kernel.vfs().close_handle(cache0.handle) == 0);
+    }
+
+    // 21. Regression test for Harddisk0 Disk IOCTLs (0x00070000 & 0x00074004)
+    {
+        const auto cache0 = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\Cache0", 0x00100003U, 1U, 0x00000018U, false);
+        assert(cache0.nt_status == 0);
+        const uint32_t out_buf = 0x70003600U;
+        const uint32_t diosb = 0x70003640U;
+        x360::DeviceIoControlRequest r1{};
+        r1.file_handle = cache0.handle;
+        r1.iosb_ptr = diosb;
+        r1.io_control_code = 0x00070000U;
+        r1.output_buffer = out_buf;
+        r1.output_length = 8;
+        assert(x360::XenonDeviceControl::dispatch(kernel.vfs(), mem, r1).nt_status == 0);
+        uint32_t bps = 0;
+        assert(mem.read_be32(out_buf + 0x04U, bps) && bps == 512U);
+
+        x360::DeviceIoControlRequest r2{};
+        r2.file_handle = cache0.handle;
+        r2.iosb_ptr = diosb;
+        r2.io_control_code = 0x00074004U;
+        r2.output_buffer = out_buf;
+        r2.output_length = 16;
+        assert(x360::XenonDeviceControl::dispatch(kernel.vfs(), mem, r2).nt_status == 0);
+        uint32_t plen = 0;
+        assert(mem.read_be32(out_buf + 0x0CU, plen) && plen == 0x20000000U);
+        assert(kernel.vfs().close_handle(cache0.handle) == 0);
+    }
+
+    // 22. Regression test for IoDismountVolumeByFileHandle (0x003C)
+    {
+        thread.cpu.gpr[3] = 0xDEADU;
+        assert(kernel.handle_thunk(0, 0x003C, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0xC0000008U);
+        const auto cache0 = kernel.vfs().open_or_create(
+            "\\Device\\Harddisk0\\Cache0", 0x00100003U, 1U, 0x00000018U, false);
+        assert(cache0.nt_status == 0);
+        thread.cpu.gpr[3] = cache0.handle;
+        assert(kernel.handle_thunk(0, 0x003C, thread, mem, yield, detail));
+        assert(thread.cpu.gpr[3] == 0);
+        assert(kernel.vfs().close_handle(cache0.handle) == 0);
+    }
+
+    // 23. Opcode 30 (MD-form) 64-bit rotate and bitmask decoding tests
+    {
+        x360::GuestMemory test_mem;
+        x360::XenonKernel test_kernel;
+        test_mem.allocate_range(0x82000000U, 0x10000U);
+        test_kernel.init_main_thread(test_mem, 0x82000000U, 0x10000U);
+        auto& t = test_kernel.threads()[0];
+
+        // 23a. rldicl r9, r10, 0, 1 (0x79490020)
+        // Expected: mask from bit 1 to 63 (0x7FFFFFFFFFFFFFFF), clears MSB
+        test_mem.write_be32(0x82000000U, 0x79490020U);
+        test_mem.write_be32(0x82000004U, 0x4E800020U); // blr
+        t.cpu.pc = 0x82000000U;
+        t.cpu.gpr[10] = 0x8000000000000005ULL;
+        t.cpu.gpr[9] = 0;
+        auto res = x360::run_xenon_scheduler(test_kernel, test_mem, 1);
+        assert(t.cpu.gpr[9] == 5ULL);
+
+        // 23b. rldicr r9, r10, 0, 0
+        // Expected: mask from bit 0 to 0 (0x8000000000000000)
+        // insn: op=30, rd=10, ra=9, sh=0, me=0, sub3=1 -> 0x79490004
+        test_mem.write_be32(0x82000008U, 0x79490004U);
+        t.cpu.pc = 0x82000008U;
+        t.cpu.gpr[10] = 0x8000000000000005ULL;
+        t.cpu.gpr[9] = 0;
+        res = x360::run_xenon_scheduler(test_kernel, test_mem, 1);
+        assert(t.cpu.gpr[9] == 0x8000000000000000ULL);
+
+        // 23c. Automatic fault investigation on invalid memory read
+        // Trigger lbzx r23, r10, r11 at unmapped address 0x99990000
+        test_mem.write_be32(0x82000010U, 0x7EEA58AEU); // lbzx r23, r10, r11
+        t.cpu.pc = 0x82000010U;
+        t.cpu.gpr[10] = 0x99990000ULL;
+        t.cpu.gpr[11] = 0;
+        res = x360::run_xenon_scheduler(test_kernel, test_mem, 1);
+        assert(res.stop_reason == x360::CpuStopReason::UnmappedMemory);
+        assert(res.fault_addr == 0x99990000U);
+        assert(std::filesystem::exists("re_lab_fault_investigation.log"));
     }
 
     fs::remove_all(temp_root);

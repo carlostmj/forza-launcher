@@ -34,6 +34,12 @@ struct VfsFileInfo {
     bool is_directory = false;
 };
 
+struct VfsDirEntry {
+    std::string name;
+    bool is_directory = false;
+    uint64_t size = 0;
+};
+
 class XenonVfs {
 public:
     XenonVfs();
@@ -43,6 +49,8 @@ public:
 
     void reset();
     bool register_device(const std::string& device_prefix, const std::filesystem::path& host_dir);
+    bool register_writable_device(const std::string& device_prefix, const std::filesystem::path& host_dir);
+    bool is_writable_path(const std::string& virtual_path) const;
     bool register_logical_device(const std::string& device_path);
     bool is_logical_device_path(const std::string& virtual_path) const;
 
@@ -59,17 +67,33 @@ public:
                             std::vector<uint8_t>& out_data,
                             uint32_t thread_id = 0);
 
+    VfsReadResult write_file(uint32_t handle,
+                             uint64_t* opt_offset,
+                             const uint8_t* data,
+                             uint32_t length,
+                             uint32_t thread_id = 0);
+
     uint32_t query_information(uint32_t handle, VfsFileInfo& out_info, uint32_t thread_id = 0);
+    uint32_t set_information(uint32_t handle,
+                             uint32_t info_class,
+                             const uint8_t* info_data,
+                             uint32_t length,
+                             uint32_t thread_id = 0);
+    uint32_t query_full_attributes(const std::string& virtual_path, VfsFileInfo& out_info, uint32_t thread_id = 0);
     uint32_t close_handle(uint32_t handle, uint32_t thread_id = 0);
 
     bool is_valid_handle(uint32_t handle);
     std::string get_handle_virtual_path(uint32_t handle);
+    uint64_t get_handle_position(uint32_t handle);
+    bool is_synchronous_handle(uint32_t handle);
+    bool list_directory(uint32_t handle, std::vector<VfsDirEntry>& out);
     const XenonPathResolver& resolver() const noexcept { return resolver_; }
 
 private:
     XenonPathResolver resolver_;
     XenonFileHandleTable handles_;
     std::vector<std::string> logical_devices_;
+    std::vector<std::string> writable_devices_;
     VfsLogLevel log_level_ = VfsLogLevel::Calls;
 };
 

@@ -13,7 +13,8 @@ uint32_t XenonFileHandleTable::open_file(const std::string& virtual_path,
                                          bool is_directory,
                                          uint64_t file_size,
                                          std::ifstream&& stream,
-                                         VfsObjectKind object_kind) {
+                                         VfsObjectKind object_kind,
+                                         bool synchronous_io) {
     const uint32_t h = next_handle_++;
     auto entry = std::make_unique<XenonFileHandle>();
     entry->handle = h;
@@ -21,6 +22,7 @@ uint32_t XenonFileHandleTable::open_file(const std::string& virtual_path,
     entry->host_path = host_path;
     entry->desired_access = desired_access;
     entry->object_kind = object_kind;
+    entry->synchronous_io = synchronous_io;
     entry->is_directory = is_directory;
     entry->file_size = file_size;
     entry->position = 0;

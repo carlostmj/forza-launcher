@@ -80,6 +80,13 @@ internal static partial class NativeCore
         byte* nameBuf,
         int nameBufLen);
 
+    [LibraryImport(DllName)]
+    public static partial uint x360_runtime_get_import_ordinal_count(nint rt, uint libraryIndex);
+
+    [LibraryImport(DllName)]
+    public static partial X360Status x360_runtime_get_import_ordinal(
+        nint rt, uint libraryIndex, uint ordinalIndex, out ushort ordinal);
+
     [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial X360Status x360_runtime_mount_device(
         nint rt,
@@ -88,6 +95,28 @@ internal static partial class NativeCore
 
     [LibraryImport(DllName)]
     public static partial void x360_runtime_set_vfs_log_level(nint rt, uint level);
+
+    public delegate void FrameCallback(uint arg0, uint arg1);
+
+    [LibraryImport(DllName)]
+    public static partial void x360_runtime_set_frame_callback(nint rt, FrameCallback cb);
+
+    [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial X360Status x360_runtime_export_re_report(nint rt, string jsonPathUtf8);
+
+    [LibraryImport(DllName)]
+    public static unsafe partial X360Status x360_runtime_get_framebuffer(
+        nint rt,
+        byte* outBgra,
+        uint width,
+        uint height,
+        out uint outSeq);
+
+    [LibraryImport(DllName)]
+    public static partial void x360_runtime_get_gpu_stats(
+        nint rt,
+        out ulong outDraws,
+        out ulong outResolves);
 
     [LibraryImport(DllName)]
     public static unsafe partial X360Status x360_runtime_run(

@@ -21,10 +21,13 @@ struct XenonFileHandle {
     std::filesystem::path host_path;
     uint32_t desired_access = 0;
     VfsObjectKind object_kind = VfsObjectKind::File;
+    bool synchronous_io = false;
     bool is_directory = false;
+    bool writable = false;
     uint64_t file_size = 0;
     uint64_t position = 0;
     std::ifstream stream;
+    std::fstream wstream;
 };
 
 class XenonFileHandleTable {
@@ -38,7 +41,8 @@ public:
                        bool is_directory,
                        uint64_t file_size,
                        std::ifstream&& stream,
-                       VfsObjectKind object_kind = VfsObjectKind::File);
+                       VfsObjectKind object_kind = VfsObjectKind::File,
+                       bool synchronous_io = false);
 
     XenonFileHandle* get(uint32_t handle);
     bool close(uint32_t handle);

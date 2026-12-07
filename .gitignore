@@ -11,3 +11,10 @@ obj/
 *.obj
 *.a
 atualizar_github.bat
+
+native/build-menu/
+run_menu_attempt*.log
+run_menu_attempt*.err.log
+run_output.log
+re_lab_fault_investigation.log
+logs/*.log

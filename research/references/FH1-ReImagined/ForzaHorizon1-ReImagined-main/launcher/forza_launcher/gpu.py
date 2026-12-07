@@ -1,0 +1,500 @@
+"""Which GPU the player has, and what is known to work on it (issue #52).
+
+Many glitches are vendor specific (docs/launcher.md, "GPU choice"): the launcher detects the
+graphics card, preselects NVIDIA / AMD / Intel / Steam Deck in Settings > Graphics, and per vendor
+offers safe defaults and marks the options that are known to misbehave there, with the reason
+and the issue number. The player's own choices always win: the presets are written into the
+settings once (first run, or when the player changes the vendor and agrees), after which only
+the player changes them; a known problem is a warning next to the option, never a restriction.
+
+No Qt in here: the detection and the tables are plain Python and tested (test_gpu.py).
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+
+from . import cleanenv
+from .paths import IS_WINDOWS
+
+NVIDIA, AMD, INTEL, DECK = "nvidia", "amd", "intel", "deck"
+VENDORS = [NVIDIA, AMD, INTEL, DECK]
+LABELS = {NVIDIA: "NVIDIA", AMD: "AMD", INTEL: "Intel", DECK: "Steam Deck"}
+PCI_VENDOR = {0x10DE: NVIDIA, 0x1002: AMD, 0x1022: AMD, 0x8086: INTEL}
+# the value of the game's gpu_vendor setting (rexglue SDK patch 0054) for each vendor the game can be told
+SDK_VENDORS = {NVIDIA: "nvidia", AMD: "amd", INTEL: "intel"}
+DECK_BOARDS = {"jupiter", "galileo"}  # LCD and OLED Steam Deck (DMI board name)
+# The Deck's APU (#140), for when the DMI names are missing or blank: its graphics (PCI 1002:163f Van Gogh
+# in the LCD model, 1002:1435 Sephiroth in the OLED) and its CPU's name in /proc/cpuinfo or Windows.
+DECK_GPU_IDS = {0x163F, 0x1435}
+DECK_APU_NAME = re.compile(r"\bAMD Custom (?:APU|GPU) 0(?:405|932)\b", re.I)
+# Adapters that are not a GPU the game could use
+_IGNORED = ("microsoft basic", "remote", "virtual", "parsec", "citrix", "vmware", "virtio", "hyper-v",
+            "mirage", "displaylink", "indirect")
+
+
+def vendor_from_text(text: str) -> str:
+    """The vendor an adapter name or manufacturer string stands for ('' if none of the four)."""
+    t = (text or "").lower()
+    if any(w in t for w in _IGNORED):
+        return ""
+    if any(w in t for w in ("nvidia", "geforce", "quadro", "tesla")):
+        return NVIDIA
+    if any(w in t for w in ("advanced micro", "amd", "radeon", "ati technologies", "ati radeon")):
+        return AMD
+    if "intel" in t:
+        return INTEL
+    return ""
+
+
+def vendor_from_pci_id(vendor_id: int) -> str:
+    return PCI_VENDOR.get(vendor_id, "")
+
+
+def pick(vendors) -> str:
+    """With several GPUs (a laptop's iGPU and dGPU) the discrete one is the one the game uses:
+    NVIDIA, then AMD, then Intel."""
+    for v in (NVIDIA, AMD, INTEL):
+        if v in vendors:
+            return v
+    return ""
+
+
+@dataclass
+class Detected:
+    vendor: str = ""    # one of VENDORS, or '' when unknown
+    name: str = ""      # a description for the player ("NVIDIA GeForce RTX 3080")
+    source: str = ""    # how it was found, for the launcher log
+
+
+# --- Linux ---------------------------------------------------------------------------------
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def is_steam_deck_dmi(board_name: str, board_vendor: str = "", product_name: str = "") -> bool:
+    b, p = (board_name or "").strip().lower(), (product_name or "").strip().lower()
+    if b in DECK_BOARDS or p in DECK_BOARDS:
+        return "valve" in (board_vendor or "").lower() or not board_vendor
+    return False
+
+
+def _cpu_model(cpuinfo: str) -> str:
+    m = re.search(r"^model name\s*:\s*(.+)$", cpuinfo or "", re.M)
+    return m.group(1).strip() if m else ""
+
+
+def steam_deck_reason(sysfs: str = "/sys", proc: str = "/proc", env=None) -> str:
+    """How this Linux PC is known to be a Steam Deck, or '' when it is not one: the DMI board or product
+    name (Jupiter, Galileo) from Valve, else the Deck's APU (its graphics' PCI id or the CPU's name).
+    Steam's SteamDeck=1 (Game Mode sets it for what it starts; Steam on other handhelds in the Deck's
+    interface does too) is only a hint: it counts with an "AMD Custom APU" CPU whose number is not known."""
+    dmi = f"{sysfs}/devices/virtual/dmi/id"
+    if is_steam_deck_dmi(_read(f"{dmi}/board_name"), _read(f"{dmi}/board_vendor"), _read(f"{dmi}/product_name")):
+        return "dmi board name"
+    for card in sorted(glob.glob(f"{sysfs}/class/drm/card*")):
+        if not re.fullmatch(r"card\d+", os.path.basename(card)):
+            continue
+        try:
+            vendor, device = int(_read(f"{card}/device/vendor"), 16), int(_read(f"{card}/device/device"), 16)
+        except ValueError:
+            continue
+        if vendor == 0x1002 and device in DECK_GPU_IDS:
+            return f"APU graphics 1002:{device:04x}"
+    cpu = _cpu_model(_read(f"{proc}/cpuinfo"))
+    if DECK_APU_NAME.search(cpu):
+        return "APU " + cpu
+    env = os.environ if env is None else env
+    if env.get("SteamDeck") == "1" and re.search(r"\bAMD Custom APU\b", cpu, re.I):
+        return "SteamDeck=1 and " + cpu
+    return ""
+
+
+def detect_linux(sysfs: str = "/sys", proc: str = "/proc", env=None) -> Detected:
+    reason = steam_deck_reason(sysfs, proc, env)
+    if reason:
+        return Detected(DECK, "Steam Deck", reason)
+    found = {}
+    for card in sorted(glob.glob(f"{sysfs}/class/drm/card*")):
+        if not re.fullmatch(r"card\d+", os.path.basename(card)):
+            continue
+        vid = _read(f"{card}/device/vendor")
+        try:
+            v = vendor_from_pci_id(int(vid, 16))
+        except ValueError:
+            continue
+        if v and v not in found:
+            found[v] = _read(f"{card}/device/device")
+    v = pick(found)
+    if not v:
+        return Detected()
+    return Detected(v, LABELS[v] + " graphics", "drm vendor id")
+
+
+# --- Windows -------------------------------------------------------------------------------
+def parse_powershell(text: str):
+    """(adapter names/manufacturers, baseboard product) from the JSON the PowerShell query prints."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return [], ""
+    gpus = data.get("gpus") or []
+    if isinstance(gpus, dict):
+        gpus = [gpus]
+    names = [" ".join(str(g.get(k) or "") for k in ("Name", "AdapterCompatibility", "PNPDeviceID")) for g in gpus]
+    return [n for n in names if n.strip()], str(data.get("board") or "")
+
+
+def parse_wmic_csv(text: str):
+    """Rows of `wmic path win32_VideoController get AdapterCompatibility,Name /format:csv`."""
+    names = []
+    rows = [r for r in (ln.strip() for ln in text.splitlines()) if r]
+    if not rows:
+        return names
+    head = [c.strip().lower() for c in rows[0].split(",")]
+    for r in rows[1:]:
+        cells = r.split(",")
+        if len(cells) == len(head):
+            d = dict(zip(head, cells))
+            names.append(f"{d.get('name', '')} {d.get('adaptercompatibility', '')}")
+    return names
+
+
+def vendor_from_adapters(names):
+    found = {}
+    for n in names:
+        v = vendor_from_text(n)
+        if not v:
+            m = re.search(r"VEN_([0-9A-F]{4})", n.upper())
+            v = vendor_from_pci_id(int(m.group(1), 16)) if m else ""
+        if v:
+            found.setdefault(v, n.strip())
+    v = pick(found)
+    return v, found.get(v, "")
+
+
+def _run(args, timeout=12):
+    flags = 0x08000000 if IS_WINDOWS else 0   # CREATE_NO_WINDOW
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, creationflags=flags,
+                          encoding="utf-8", errors="replace", env=cleanenv.clean_environment()).stdout
+
+
+# One PowerShell process answers both this module and specs.py (the PC's CPU, RAM and video memory).
+# Win32_VideoController.AdapterRAM is a uint32 (capped at 4 GB); the display class registry key holds the
+# real size (HardwareInformation.qwMemorySize), matched to the adapter by its driver description.
+PS_QUERY = (
+    "$g = @(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,PNPDeviceID,AdapterRAM);"
+    "$b = (Get-CimInstance Win32_BaseBoard).Product;"
+    "$c = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors);"
+    "$m = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory;"
+    "$k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}';"
+    "$v = @(Get-ChildItem $k -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^[0-9]{4}$' } |"
+    " ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue;"
+    " @{Desc=$p.DriverDesc; Mem=$p.'HardwareInformation.qwMemorySize'} });"
+    "ConvertTo-Json -Compress -Depth 4 @{gpus=$g; board=$b; cpus=$c; ram=$m; vram=$v}")
+_ps_text = None
+
+
+def powershell_text() -> str:
+    """The query's JSON, asked once per launcher session."""
+    global _ps_text
+    if _ps_text is None:
+        _ps_text = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_QUERY])
+    return _ps_text
+
+
+def detect_windows() -> Detected:
+    names, board = [], ""
+    try:
+        names, board = parse_powershell(powershell_text())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    source = "powershell"
+    if not names:
+        source = "wmic"
+        try:
+            names = parse_wmic_csv(_run(["wmic", "path", "win32_VideoController", "get",
+                                         "AdapterCompatibility,Name", "/format:csv"]))
+            board = board or " ".join(_run(["wmic", "baseboard", "get", "product"]).split()[1:2])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if board.strip().lower() in DECK_BOARDS:
+        return Detected(DECK, "Steam Deck", source + " baseboard")
+    if any(DECK_APU_NAME.search(n) for n in names):
+        return Detected(DECK, "Steam Deck", source + " APU graphics")
+    v, name = vendor_from_adapters(names)
+    return Detected(v, name or (LABELS[v] + " graphics" if v else ""), source) if v else Detected()
+
+
+def detect() -> Detected:
+    """The player's GPU. FORZA_GPU=nvidia|amd|intel|deck overrides (testing, odd setups)."""
+    forced = os.environ.get("FORZA_GPU", "").strip().lower()
+    if forced in VENDORS:
+        return Detected(forced, LABELS[forced], "FORZA_GPU")
+    try:
+        return detect_windows() if IS_WINDOWS else detect_linux()
+    except Exception:  # detection must never stop the launcher
+        return Detected()
+
+
+# --- the Vulkan driver (#672) ----------------------------------------------------------------------
+# Intel integrated graphics on a Vulkan 1.2 driver can't run the game's Vulkan renderer: an HD 520 on
+# Vulkan 1.2.203 lost the device before the title screen (#669), a UHD on 1.2.131 ran at about 1 fps
+# (#640). Only Intel iGPUs: an AMD driver's Vulkan version says nothing about its age (Vega iGPUs
+# report 1.3.2xx on current drivers, #268).
+VK_INTEGRATED, VK_DISCRETE = 1, 2
+PCI_INTEL = 0x8086
+INTEL_VULKAN_MIN = (1, 3)
+_vk_devices = []
+
+
+def vulkan_probe_command(out_file) -> list:
+    from . import paths
+    if paths.FROZEN:
+        return [sys.executable, "--vulkan-devices", str(out_file)]
+    return [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "vulkan_probe.py"),
+            str(out_file)]
+
+
+def parse_vulkan_devices(text: str):
+    """[{name, vendor_id, device_id, type, api, driver}] from vulkan_probe's JSON; None when it found nothing."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    devices = data.get("devices") if isinstance(data, dict) else None
+    if not isinstance(devices, list):
+        return None
+    out = []
+    for d in devices:
+        if not isinstance(d, dict) or not isinstance(d.get("vendor_id"), int) or not isinstance(d.get("type"), int):
+            continue
+        out.append({"name": str(d.get("name") or ""), "vendor_id": d["vendor_id"],
+                    "device_id": d.get("device_id") if isinstance(d.get("device_id"), int) else 0,
+                    "type": d["type"], "api": str(d.get("api") or ""),
+                    "driver": d.get("driver") if isinstance(d.get("driver"), int) else 0})
+    return out or None
+
+
+def vulkan_devices(timeout=15):
+    """This PC's Vulkan devices (parse_vulkan_devices), or None when unknown. Asked once per launcher
+    session, in a process of its own. FORZA_VULKAN_DEVICES='{"devices": [...]}' overrides (testing)."""
+    forced = os.environ.get("FORZA_VULKAN_DEVICES", "").strip()
+    if forced:
+        return parse_vulkan_devices(forced)
+    if not _vk_devices:
+        found = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="forza-vk-") as tmp:
+                out = os.path.join(tmp, "devices.json")
+                _run(vulkan_probe_command(out), timeout=timeout)
+                found = parse_vulkan_devices(_read(out))
+        except Exception:  # detection must never stop the launcher
+            found = None
+        _vk_devices.append(found)
+    return _vk_devices[0]
+
+
+def api_tuple(text):
+    """(1, 2, 203) from '1.2.203'; None when it is not a version."""
+    m = re.fullmatch(r"\s*(\d+)\.(\d+)(?:\.(\d+))?\s*", str(text or ""))
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def game_vulkan_device(devices, vendor: str, index: int = -1):
+    """The device the game's Vulkan renderer takes: the one at vulkan_device when set, else the chosen
+    vendor's (--gpu_vendor), discrete before integrated; without a vendor, any discrete one first."""
+    devices = [d for d in devices or [] if isinstance(d, dict)]
+    if 0 <= index < len(devices):
+        return devices[index]
+    if vendor in SDK_VENDORS:
+        devices = [d for d in devices if vendor_from_pci_id(d.get("vendor_id", 0)) == vendor]
+    rank = {VK_DISCRETE: 0, VK_INTEGRATED: 1}
+    return min(devices, key=lambda d: rank.get(d.get("type"), 2), default=None)
+
+
+def old_intel_vulkan(devices, vendor: str, index: int = -1):
+    """The game's Vulkan device when it is an Intel integrated GPU whose driver reports a Vulkan API below
+    1.3, else None (also when the version is not known)."""
+    d = game_vulkan_device(devices, vendor, index)
+    if d is None or d.get("vendor_id") != PCI_INTEL or d.get("type") != VK_INTEGRATED:
+        return None
+    api = api_tuple(d.get("api"))
+    return d if api is not None and api[:2] < INTEL_VULKAN_MIN else None
+
+
+def old_intel_vulkan_text(device, windows=None) -> str:
+    """What the player reads on Setup, Play and next to Graphics API."""
+    windows = IS_WINDOWS if windows is None else windows
+    name = device.get("name") or "Your Intel graphics"
+    api = ".".join(str(x) for x in (api_tuple(device.get("api")) or ())) or device.get("api", "")
+    text = (f"The Intel graphics driver is too old for the game's Vulkan renderer: {name} reports Vulkan {api}, "
+            "and the game needs 1.3 (on 1.2 it closes before the title screen or runs at about 1 fps). ")
+    if windows:
+        return text + ("Update the Intel graphics driver from intel.com, or use Direct3D 12 "
+                       "(Settings > Graphics > Graphics API).")
+    return text + ("Update Mesa: install your distribution's updates (with the Flatpak launcher, run "
+                   "flatpak update).")
+
+
+# --- what is known per vendor ----------------------------------------------------------------
+@dataclass
+class Known:
+    """A setting value that misbehaves on a vendor: shown as a warning while the setting has it."""
+    key: str
+    test: object          # callable(value) -> bool
+    text: str             # what happens
+    issue: int
+    choice_note: str = ""  # appended to that choice's label, for choice settings (value -> note)
+    choice_value: object = None
+
+
+@dataclass
+class Preset:
+    label: str
+    settings: dict        # written into the settings when the preset is applied
+    summary: str          # one line for the player
+    known: list = field(default_factory=list)
+    notes: list = field(default_factory=list)   # (text, issue) about things no setting changes
+
+
+_FSR = {"present_effect": "fsr", "resolution_scale": 1, "async_shader_compilation": True,
+        "store_shaders": True}
+# The Steam Deck's settings (#140, docs/steam_deck.md), also what specs.py offers on one. The command
+# processor of the GPU emulation sets its frame rate (docs/perf.md): the one-pass scene takes about a fifth
+# of its work away, and 540p saves only GPU time. Shadow, texture and car detail stay the game's own (their cost
+# is within the noise on a fast PC, docs/graphics-detail.md; not measured on a Deck), and so does paint job
+# detail (its cost is memory per car, which the Deck's shared 16 GB has least of). Its 16:10 screen shows
+# the 16:9 picture pixel for pixel between two bars.
+DECK_SETTINGS = {"frame_rate": 30, "resolution_scale": 1, "present_effect": "fsr", "scene_msaa": "off",
+                 "world_shadow_detail": "console", "world_texture_detail": "console", "world_car_detail": "console",
+                 "livery_bake_scale": 1, "scene_resolution": "720",
+                 "present_letterbox": True}
+
+PRESETS = {
+    NVIDIA: Preset(
+        "NVIDIA",
+        {**_FSR, "frame_rate": 60, "gpu_backend": "vulkan", "vulkan_store_pipeline_cache": False},
+        "Vulkan, render scale 1 to 2 with AMD FSR 1, 60 fps, background shader compilation on; the driver "
+        "keeps compiled pipelines in its own cache.",
+        [Known("gpu_backend", lambda v: v == "d3d12",
+               "Direct3D 12 flickers on NVIDIA and turns reflections on glass and paint green.", 46,
+               "flickers on NVIDIA, #46", "d3d12"),
+         Known("resolution_scale", lambda v: int(v) >= 3,
+               "Render scale 3 and above flickers and shows coloured artifacts across the map on NVIDIA; "
+               "2 is the most tested.", 47),
+         Known("async_shader_compilation", lambda v: not v,
+               "Vulkan stutters on NVIDIA while shaders compile; keep background compilation on.", 49),
+         Known("store_shaders", lambda v: not v,
+               "Without the shader cache every start stutters again (worse on NVIDIA, Vulkan).", 49),
+         Known("vulkan_store_pipeline_cache", lambda v: bool(v),
+               "Saved pipelines can be reused at startup. On NVIDIA, the file and its in-memory data can "
+               "each reach about 512 MiB, and pipelines that did not fit still compile again.", 640)],
+        [("Vulkan can still stutter with a warm shader cache; play a session so the cache fills.", 49)]),
+    AMD: Preset(
+        "AMD",
+        {**_FSR, "frame_rate": 60, "gpu_backend": "vulkan"},
+        "Vulkan, render scale 1 with AMD FSR 1, 60 fps. Render scale up to 4 is tested clean on Radeon.",
+        [], []),
+    INTEL: Preset(
+        "Intel",
+        {**_FSR, "frame_rate": 30, "gpu_backend": "vulkan"},
+        "Vulkan, render scale 1 with AMD FSR 1, the console's 30 fps. Not tested on Intel graphics.",
+        [Known("resolution_scale", lambda v: int(v) >= 2,
+               "Integrated Intel graphics are slow at render scale 2 and above (not measured).", 0),
+         Known("gpu_backend", lambda v: v == "d3d12",
+               "Direct3D 12 takes a different render target path on Intel and was never tested.", 0,
+               "untested on Intel", "d3d12"),
+         Known("gpu_backend", lambda v: v == "regpu",
+               "ReGPU (experimental) was never tested on Intel graphics; with an old Intel driver Direct3D 12 "
+               "is the advice.", 0, "untested on Intel", "regpu")],
+        [("Nobody has reported a run on Intel graphics yet; please say how it goes (GitHub issues).", 0)]),
+    DECK: Preset(
+        "Steam Deck",
+        {**_FSR, **DECK_SETTINGS, "gpu_backend": "vulkan"},
+        "Vulkan, render scale 1 with AMD FSR 1, 30 fps, Scene anti-aliasing Off and Console shadow and "
+        "texture detail: the Deck is limited by the CPU time of the GPU emulation.",
+        [Known("resolution_scale", lambda v: int(v) >= 2,
+               "The Steam Deck runs 17 to 25 fps at render scale 1; higher scales are slower still.", 45),
+         Known("frame_rate", lambda v: int(v) > 40,
+               "The Steam Deck cannot hold more than 30 fps in most places (17 to 25 fps measured at 60); "
+               "40 suits its screen at 40 Hz.", 45)],
+        [("40 fps divides the Deck's screen at 40 Hz (LCD) or 80 Hz (OLED): set that refresh rate in Steam's "
+          "Performance menu, then Frame rate 40 or Match display. The Deck holds it only in light scenes; 30 "
+          "on a 60 Hz screen is steadier.", 140),
+         ("The Deck's 1280x800 screen shows the game's 16:9 picture pixel for pixel with a thin black bar above "
+          "and below (Letterbox other aspect ratios, on by default).", 140),
+         ("Battery saver (Display > Frame rate) can start the game on these settings by itself whenever "
+          "the Deck runs on its battery (Auto on battery), whatever you set for playing docked.", 140)]),
+}
+
+
+def label(vendor: str) -> str:
+    return LABELS.get(vendor, "Other / not sure")
+
+
+def preset(vendor: str):
+    return PRESETS.get(vendor)
+
+
+def settings_for(vendor: str) -> dict:
+    """The values the vendor's preset sets; the Windows-only gpu_backend is dropped elsewhere."""
+    p = PRESETS.get(vendor)
+    if p is None:
+        return {}
+    out = dict(p.settings)
+    if not IS_WINDOWS:
+        out.pop("gpu_backend", None)
+    return out
+
+
+def warnings(vendor: str, settings: dict):
+    """[(key, text, issue)] for the settings that hold a value known to misbehave on the vendor."""
+    p = PRESETS.get(vendor)
+    out = []
+    if p is None:
+        return out
+    for k in p.known:
+        if k.key == "gpu_backend" and not IS_WINDOWS:
+            continue
+        if k.key in settings:
+            try:
+                bad = k.test(settings[k.key])
+            except (TypeError, ValueError):
+                bad = False
+            if bad:
+                out.append((k.key, k.text, k.issue))
+    return out
+
+
+def choice_note(vendor: str, key: str, value) -> str:
+    """Suffix for a choice's label ('flickers on NVIDIA, #46'), or ''."""
+    p = PRESETS.get(vendor)
+    if p is None:
+        return ""
+    for k in p.known:
+        if k.key == key and k.choice_note and k.choice_value == value:
+            return k.choice_note
+    return ""
+
+
+def issue_text(issue: int) -> str:
+    return f" (#{issue})" if issue else ""
+
+
+def apply_preset(settings: dict, vendor: str) -> list:
+    """Write the vendor's preset into settings; returns the keys that changed."""
+    changed = []
+    for key, value in settings_for(vendor).items():
+        if settings.get(key) != value:
+            settings[key] = value
+            changed.append(key)
+    return changed

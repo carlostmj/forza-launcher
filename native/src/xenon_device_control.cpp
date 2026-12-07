@@ -64,6 +64,8 @@ DeviceIoControlResult XenonDeviceControl::dispatch(XenonVfs& vfs, GuestMemory& m
     DeviceIoControlResult res{kStatusInvalidDeviceRequest, 0};
     if (vpath_lower.rfind("\\device\\image", 0) == 0) {
         res = handle_image_device(req, mem);
+    } else if (vpath_lower.rfind("\\device\\harddisk0", 0) == 0) {
+        res = handle_disk_device(req, mem);
     } else {
         std::fprintf(stderr, "[IOCTL] Unsupported device='%s' ioctl=0x%08X status=0x%08X\n",
                      vpath.c_str(), req.io_control_code, kStatusInvalidDeviceRequest);
@@ -92,6 +94,44 @@ DeviceIoControlResult XenonDeviceControl::handle_image_device(const DeviceIoCont
 
     default:
         std::fprintf(stderr, "[IOCTL] \\Device\\Image unknown ioctl=0x%08X handle=0x%X status=0x%08X\n",
+                     req.io_control_code, req.file_handle, kStatusInvalidDeviceRequest);
+        return {kStatusInvalidDeviceRequest, 0};
+    }
+}
+
+DeviceIoControlResult XenonDeviceControl::handle_disk_device(const DeviceIoControlRequest& req, GuestMemory& mem) {
+    constexpr uint32_t kIoctlDiskGetDriveGeometry  = 0x00070000U;
+    constexpr uint32_t kIoctlDiskGetPartitionInfo = 0x00074004U;
+
+    switch (req.io_control_code) {
+    case kIoctlDiskGetDriveGeometry: {
+        if (!req.output_buffer || req.output_length < 8U) {
+            std::fprintf(stderr, "[IOCTL] \\Device\\Harddisk0 GetDriveGeometry small buf len=%u\n", req.output_length);
+            return {kStatusInvalidParameter, 0};
+        }
+        // Xbox 360 DISK_GEOMETRY: 8 bytes (Sectors BE32 + BytesPerSector BE32)
+        mem.write_be32(req.output_buffer + 0x00U, 0x00100000U); // Sectors (512 MiB)
+        mem.write_be32(req.output_buffer + 0x04U, 512U);        // BytesPerSector
+        std::fprintf(stderr, "[IOCTL] \\Device\\Harddisk0 ioctl=0x%08X (GetDriveGeometry) handle=0x%X status=0x%08X\n",
+                     req.io_control_code, req.file_handle, kStatusSuccess);
+        return {kStatusSuccess, 8U};
+    }
+    case kIoctlDiskGetPartitionInfo: {
+        if (!req.output_buffer || req.output_length < 16U) {
+            std::fprintf(stderr, "[IOCTL] \\Device\\Harddisk0 GetPartitionInfo small buf len=%u\n", req.output_length);
+            return {kStatusInvalidParameter, 0};
+        }
+        // Xbox 360 PARTITION_INFORMATION: 16 bytes (StartingOffset BE64 + PartitionLength BE64)
+        mem.write_be32(req.output_buffer + 0x00U, 0U);
+        mem.write_be32(req.output_buffer + 0x04U, 0U);
+        mem.write_be32(req.output_buffer + 0x08U, 0U);
+        mem.write_be32(req.output_buffer + 0x0CU, 0x20000000U); // PartitionLength = 512 MiB
+        std::fprintf(stderr, "[IOCTL] \\Device\\Harddisk0 ioctl=0x%08X (GetPartitionInfo) handle=0x%X status=0x%08X\n",
+                     req.io_control_code, req.file_handle, kStatusSuccess);
+        return {kStatusSuccess, 16U};
+    }
+    default:
+        std::fprintf(stderr, "[IOCTL] \\Device\\Harddisk0 unknown ioctl=0x%08X handle=0x%X status=0x%08X\n",
                      req.io_control_code, req.file_handle, kStatusInvalidDeviceRequest);
         return {kStatusInvalidDeviceRequest, 0};
     }

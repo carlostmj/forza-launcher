@@ -56,6 +56,8 @@ typedef struct X360RunResult {
     uint32_t fault_addr;
 } X360RunResult;
 
+typedef void (*X360FrameCallback)(uint32_t arg0, uint32_t arg1);
+
 typedef struct X360Runtime X360Runtime;
 
 X360_API const char* x360_core_version(void);
@@ -63,11 +65,17 @@ X360_API X360Status x360_inspect_xex(const char* path_utf8, X360XexInfo* out_inf
 
 X360_API X360Runtime* x360_runtime_create(void);
 X360_API void x360_runtime_destroy(X360Runtime* rt);
+X360_API void x360_runtime_set_frame_callback(X360Runtime* rt, X360FrameCallback cb);
 X360_API X360Status x360_runtime_load_xex(X360Runtime* rt, const char* path_utf8, char* err_buf, int32_t err_buf_len);
 X360_API X360Status x360_runtime_get_info(const X360Runtime* rt, X360XexInfo* out_info);
 X360_API X360Status x360_runtime_get_import_name(const X360Runtime* rt, uint32_t index, char* name_buf, int32_t name_buf_len);
+X360_API uint32_t x360_runtime_get_import_ordinal_count(const X360Runtime* rt, uint32_t library_index);
+X360_API X360Status x360_runtime_get_import_ordinal(const X360Runtime* rt, uint32_t library_index, uint32_t ordinal_index, uint16_t* out_ordinal);
 X360_API X360Status x360_runtime_mount_device(X360Runtime* rt, const char* device_prefix_utf8, const char* host_dir_utf8);
 X360_API void x360_runtime_set_vfs_log_level(X360Runtime* rt, uint32_t level);
+X360_API X360Status x360_runtime_export_re_report(const X360Runtime* rt, const char* json_path_utf8);
+X360_API X360Status x360_runtime_get_framebuffer(const X360Runtime* rt, uint8_t* out_bgra, uint32_t width, uint32_t height, uint32_t* out_seq);
+X360_API void x360_runtime_get_gpu_stats(const X360Runtime* rt, uint64_t* out_draws, uint64_t* out_resolves);
 X360_API X360Status x360_runtime_run(X360Runtime* rt, uint64_t max_steps, X360RunResult* out_result, char* detail_buf, int32_t detail_buf_len);
 
 #ifdef __cplusplus

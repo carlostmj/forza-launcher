@@ -1,23 +1,25 @@
-# Forza Launcher
+# Xbox 360 Runner
 
-![Forza Launcher Banner](assets/banner.jpg)
+![Xbox 360 Runner Banner](assets/banner.png)
 
-> Launcher e runtime nativo em **C++** + **.NET 10** com o objetivo de gerar um **executável único de inicialização (`Xbox360Runner.exe`)** para carregar e iniciar o jogo diretamente no Windows.
+> Runtime para Xbox 360 em **C++** + **.NET 10**, com o executável `Xbox360Runner.exe` para carregar e iniciar jogos diretamente no Windows. O Forza Horizon é o primeiro alvo de validação.
 
 ---
 
 ## Objetivo do Projeto
 
-Construir uma camada de execução leve e modular que compila o núcleo nativo (`x360core.dll`) e o empacota junto ao executável `.NET` (`Xbox360Runner.exe`), responsável por resolver caminhos, montar o VFS, carregar o binário XEX2 e iniciar o jogo.
+Construir um runtime leve e modular que compila o núcleo nativo (`x360core.dll`) e o empacota junto ao executável `.NET` (`Xbox360Runner.exe`), responsável por resolver caminhos, montar o VFS, carregar binários XEX2 e executar jogos de Xbox 360.
 
 ---
 
 ## Estrutura do Repositório
 
 ```text
-Forza Launcher/
+Xbox 360 Runner/
 ├── assets/
 │   └── banner.jpg              # Banner do projeto
+├── docs/                       # Guias técnicos e documentação da build
+├── scripts/analysis/           # Scripts Python auxiliares de análise
 ├── native/                     # Núcleo nativo em C++ (CMake + Ninja)
 │   ├── include/                # Headers (x360_api, xenon_cpu, xenon_kernel, xenon_vfs, xex2_loader, aes128)
 │   ├── src/                    # Implementação C++ da CPU, memória, kernel, VFS e loader
@@ -31,9 +33,17 @@ Forza Launcher/
 ├── build.bat                   # Compila x360core.dll (Release) e Xbox360Runner.exe (.NET 10)
 ```
 
+Os scripts Python são auxiliares e não fazem parte do build do Runner. Consulte
+[scripts/README.md](scripts/README.md) para a lista e
+[docs/README.md](docs/README.md) para o índice da documentação.
+
 ---
 
 ## Como Compilar o Executável
+
+O Runner mantém perfis XEX e resultados do RE Lab por jogo. Veja
+[docs/game-compatibility-database.md](docs/game-compatibility-database.md) para
+consultar o catálogo local e o conhecimento de APIs confirmado.
 
 ### Pré-requisitos
 - **CMake** + **Ninja** + **LLVM/MinGW (`clang++` x86_64)**
